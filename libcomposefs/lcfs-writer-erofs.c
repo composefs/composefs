@@ -1534,6 +1534,16 @@ static const erofs_inode *lcfs_image_get_erofs_inode(struct lcfs_image_data *dat
 	return (const erofs_inode *)inode_data;
 }
 
+/* Return true if the [offset, offset + len) byte range lies fully within the
+ * decoded image buffer. Offsets are computed in 64-bit by the callers to avoid
+ * the 32-bit wrap a crafted raw_blkaddr could otherwise cause. */
+static bool erofs_image_range_valid(struct lcfs_image_data *data,
+				    uint64_t offset, uint64_t len)
+{
+	return offset <= data->erofs_data_size &&
+	       len <= data->erofs_data_size - offset;
+}
+
 static struct lcfs_node_s *lcfs_build_node_from_image(struct lcfs_image_data *data,
 						      uint64_t nid,
 						      Hash_table *filter);
@@ -1543,10 +1553,21 @@ static int erofs_readdir_block(struct lcfs_image_data *data,
 			       size_t block_size, Hash_table *filter)
 {
 	const struct erofs_dirent *dirents = (struct erofs_dirent *)block;
-	size_t dirents_size = lcfs_u16_from_file(dirents[0].nameoff);
+	size_t dirents_size;
 	size_t n_dirents, i;
 
-	if (dirents_size % sizeof(struct erofs_dirent) != 0) {
+	/* Need at least one dirent header to read the name-area offset. */
+	if (block_size < sizeof(struct erofs_dirent)) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	dirents_size = lcfs_u16_from_file(dirents[0].nameoff);
+
+	/* The dirent array [0, dirents_size) must fit the block and be a whole
+	 * number of dirents. */
+	if (dirents_size > block_size ||
+	    dirents_size % sizeof(struct erofs_dirent) != 0) {
 		/* This should not happen for valid filesystems */
 		errno = EINVAL;
 		return -1;
@@ -1562,13 +1583,27 @@ static int erofs_readdir_block(struct lcfs_image_data *data,
 		uint16_t child_name_len;
 		cleanup_node struct lcfs_node_s *child = NULL;
 
+		/* The name must start after the dirent array and within the block. */
+		if (nameoff < dirents_size || nameoff > block_size) {
+			errno = EINVAL;
+			return -1;
+		}
+
 		/* Compute length of the name, which is a bit weird for the last dirent */
 		child_name = (char *)(block + nameoff);
-		if (i + 1 < n_dirents)
-			child_name_len =
-				lcfs_u16_from_file(dirents[i + 1].nameoff) - nameoff;
-		else
+		if (i + 1 < n_dirents) {
+			uint16_t next_nameoff =
+				lcfs_u16_from_file(dirents[i + 1].nameoff);
+			/* Names are stored in order; the next offset bounds this
+			 * name and must itself stay within the block. */
+			if (next_nameoff < nameoff || next_nameoff > block_size) {
+				errno = EINVAL;
+				return -1;
+			}
+			child_name_len = next_nameoff - nameoff;
+		} else {
 			child_name_len = strnlen(child_name, block_size - nameoff);
+		}
 
 		if ((child_name_len == 1 && child_name[0] == '.') ||
 		    (child_name_len == 2 && child_name[0] == '.' &&
@@ -1690,6 +1725,7 @@ static struct lcfs_node_s *lcfs_build_node_from_image(struct lcfs_image_data *da
 	size_t tail_size;
 	const uint8_t *tail_data;
 	const uint8_t *oob_data;
+	uint64_t raw_blk_off;
 	int ret;
 
 	cino = lcfs_image_get_erofs_inode(data, nid);
@@ -1785,7 +1821,8 @@ static struct lcfs_node_s *lcfs_build_node_from_image(struct lcfs_image_data *da
 	tailpacked = erofs_inode_is_tailpacked(cino);
 	tail_size = tailpacked ? file_size % EROFS_BLKSIZ : 0;
 	tail_data = ((uint8_t *)cino) + isize + xattr_size;
-	oob_data = data->erofs_data + raw_blkaddr * EROFS_BLKSIZ;
+	raw_blk_off = (uint64_t)raw_blkaddr * EROFS_BLKSIZ;
+	oob_data = data->erofs_data + raw_blk_off;
 
 	n_blocks = round_up(file_size, EROFS_BLKSIZ) / EROFS_BLKSIZ;
 	last_oob_block = tailpacked ? n_blocks - 1 : n_blocks;
@@ -1794,6 +1831,7 @@ static struct lcfs_node_s *lcfs_build_node_from_image(struct lcfs_image_data *da
 		/* First read the out-of-band blocks */
 		for (uint64_t block = 0; block < last_oob_block; block++) {
 			const uint8_t *block_data = oob_data + block * EROFS_BLKSIZ;
+			uint64_t block_off = raw_blk_off + block * EROFS_BLKSIZ;
 			size_t block_size = EROFS_BLKSIZ;
 
 			if (!tailpacked && block + 1 == last_oob_block) {
@@ -1803,6 +1841,12 @@ static struct lcfs_node_s *lcfs_build_node_from_image(struct lcfs_image_data *da
 				}
 			}
 
+			/* The data block must lie within the image. */
+			if (!erofs_image_range_valid(data, block_off, block_size)) {
+				errno = EINVAL;
+				return NULL;
+			}
+
 			if (erofs_readdir_block(data, node, block_data,
 						block_size, filter) < 0)
 				return NULL;
@@ -1810,6 +1854,11 @@ static struct lcfs_node_s *lcfs_build_node_from_image(struct lcfs_image_data *da
 
 		/* Then inline */
 		if (tailpacked) {
+			uint64_t tail_off = (uint64_t)(tail_data - data->erofs_data);
+			if (!erofs_image_range_valid(data, tail_off, tail_size)) {
+				errno = EINVAL;
+				return NULL;
+			}
 			if (erofs_readdir_block(data, node, tail_data,
 						tail_size, filter) < 0)
 				return NULL;
@@ -1827,10 +1876,18 @@ static struct lcfs_node_s *lcfs_build_node_from_image(struct lcfs_image_data *da
 		}
 
 		if (tailpacked) {
+			uint64_t tail_off = (uint64_t)(tail_data - data->erofs_data);
+			if (!erofs_image_range_valid(data, tail_off, file_size)) {
+				errno = EINVAL;
+				return NULL;
+			}
 			memcpy(name_buf, tail_data, file_size);
 		} else {
-			memcpy(name_buf, data->erofs_data + raw_blkaddr * EROFS_BLKSIZ,
-			       file_size);
+			if (!erofs_image_range_valid(data, raw_blk_off, file_size)) {
+				errno = EINVAL;
+				return NULL;
+			}
+			memcpy(name_buf, data->erofs_data + raw_blk_off, file_size);
 		}
 		name_buf[file_size] = 0;
 		if (lcfs_node_set_symlink_payload(node, name_buf) < 0)
@@ -1857,10 +1914,19 @@ static struct lcfs_node_s *lcfs_build_node_from_image(struct lcfs_image_data *da
 		}
 
 		oob_size = tailpacked ? last_oob_block * EROFS_BLKSIZ : file_size;
-		memcpy(content, data->erofs_data + raw_blkaddr * EROFS_BLKSIZ,
-		       oob_size);
-		if (tailpacked)
+		if (!erofs_image_range_valid(data, raw_blk_off, oob_size)) {
+			errno = EINVAL;
+			return NULL;
+		}
+		memcpy(content, data->erofs_data + raw_blk_off, oob_size);
+		if (tailpacked) {
+			uint64_t tail_off = (uint64_t)(tail_data - data->erofs_data);
+			if (!erofs_image_range_valid(data, tail_off, tail_size)) {
+				errno = EINVAL;
+				return NULL;
+			}
 			memcpy(content + oob_size, tail_data, tail_size);
+		}
 
 		ret = lcfs_node_set_content(node, content, file_size);
 		if (ret < 0) {
